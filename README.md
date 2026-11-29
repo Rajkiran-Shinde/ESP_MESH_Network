@@ -8,12 +8,15 @@ A robust, low-power peer-to-peer mesh networking firmware developed for the **Se
 
 All project documentation, hardware specs, and API manuals are located in the [`DOCS/`](file:///d:/RAJ/Mesh_Network/CODE/Mesh_Net_V1.0/DOCS) folder:
 
-* 📖 **[Stage 1A Journey & Architecture](file:///d:/RAJ/Mesh_Network/CODE/Mesh_Net_V1.0/DOCS/Stage1A.md)**:
-  Complete step-by-step documentation of Stage 1A hardware bring-up, driver design, toolchain fixes, and Wi-Fi Layer 1 foundation.
+### Phase 1: Point-to-Point Foundation
+* 📖 **[Stage 1: Hardware Bring-Up & Layer 1](file:///d:/RAJ/Mesh_Network/CODE/Mesh_Net_V1.0/DOCS/Phase1/Stage1.md)**:
+  Hardware bring-up, LED and RF switch drivers, tactile button sensing, and fixed-channel Wi-Fi setup.
+* 🎙️ **[Stage 2: Peer-to-Peer ESP-NOW & Event-Driven Architecture](file:///d:/RAJ/Mesh_Network/CODE/Mesh_Net_V1.0/DOCS/Phase1/Stage2.md)**:
+  Direct wireless messaging between two nodes, automatic discovery via beacons, remote button-triggered LED toggling, explicit sequence-tracked ACKs, and non-blocking FreeRTOS tasks.
 
+### Reference Manuals
 * 🛠️ **[API Documentation](file:///d:/RAJ/Mesh_Network/CODE/Mesh_Net_V1.0/DOCS/API_DOCS.md)**:
-  Comprehensive reference of all subsystem APIs, data structures, parameters, and code examples (LED Driver, RF Antenna Switch, GPIO, Wi-Fi PHY, NVS).
-
+  Comprehensive reference of all subsystem APIs, data structures, parameters, and code examples.
 * 📌 **[Pin Configuration & Hardware Reference](file:///d:/RAJ/Mesh_Network/CODE/Mesh_Net_V1.0/DOCS/pinconfig.md)**:
   Single source of truth cheat sheet for all digital pins, SoC GPIO mappings, logic levels, and peripheral assignments.
 
