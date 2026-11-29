@@ -8,11 +8,13 @@ A robust, low-power peer-to-peer mesh networking firmware developed for the **Se
 
 All project documentation, hardware specs, and API manuals are located in the [`DOCS/`](file:///d:/RAJ/Mesh_Network/CODE/Mesh_Net_V1.0/DOCS) folder:
 
-### Phase 1: Point-to-Point Foundation
+### Phase 1: Point-to-Point & Multi-Node Identity
 * 📖 **[Stage 1: Hardware Bring-Up & Layer 1](file:///d:/RAJ/Mesh_Network/CODE/Mesh_Net_V1.0/DOCS/Phase1/Stage1.md)**:
   Hardware bring-up, LED and RF switch drivers, tactile button sensing, and fixed-channel Wi-Fi setup.
 * 🎙️ **[Stage 2: Peer-to-Peer ESP-NOW & Event-Driven Architecture](file:///d:/RAJ/Mesh_Network/CODE/Mesh_Net_V1.0/DOCS/Phase1/Stage2.md)**:
-  Direct wireless messaging between two nodes, automatic discovery via beacons, remote button-triggered LED toggling, explicit sequence-tracked ACKs, and non-blocking FreeRTOS tasks.
+  Direct wireless messaging between two nodes, automatic discovery via beacons, remote button-triggered LED toggling, and explicit sequence-tracked ACKs.
+* 🆔 **[Stage 3: Node Identity, Dynamic Discovery & Health Tracking](file:///d:/RAJ/Mesh_Network/CODE/Mesh_Net_V1.0/DOCS/Phase1/Stage3.md)**:
+  Deterministic 32-bit FNV-1a Node IDs, mutex-protected multi-node table, duplicate ID collision detection, 10s node timeout tracking (ONLINE/OFFLINE), and periodic live console summary.
 
 ### Reference Manuals
 * 🛠️ **[API Documentation](file:///d:/RAJ/Mesh_Network/CODE/Mesh_Net_V1.0/DOCS/API_DOCS.md)**:

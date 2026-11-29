@@ -15,48 +15,51 @@
 uint16_t packet_next_seq(void);
 
 /**
- * @brief Constructs a mesh packet with magic byte, sequence number, and MAC addresses.
+ * @brief Constructs a mesh packet with magic byte, sequence number, and Node IDs.
+ * 
+ * Automatically populates src_id using node_table_get_local_id().
  * 
  * @param pkt Output packet buffer.
  * @param type Packet type (mesh_pkt_type_t).
- * @param dst_mac Destination MAC address (or broadcast).
+ * @param dst_id Destination Node ID or MESH_BROADCAST_ID.
  * @param payload Pointer to application payload data (or NULL if payload_len == 0).
  * @param payload_len Length of application payload in bytes (<= MESH_MAX_PAYLOAD).
  * @return esp_err_t ESP_OK on success, or ESP_ERR_INVALID_ARG on failure.
  */
-esp_err_t packet_build(mesh_packet_t *pkt, mesh_pkt_type_t type, const uint8_t dst_mac[6],
+esp_err_t packet_build(mesh_packet_t *pkt, mesh_pkt_type_t type, uint32_t dst_id,
                        const void *payload, uint8_t payload_len);
 
 /**
  * @brief Builds an explicit ACK packet referencing a received sequence number.
  * 
  * @param pkt Output packet buffer.
- * @param dst_mac Destination MAC address to send ACK to.
+ * @param dst_id Destination Node ID to send ACK to.
  * @param acked_seq Sequence number being acknowledged.
  * @return esp_err_t ESP_OK on success.
  */
-esp_err_t packet_build_ack(mesh_packet_t *pkt, const uint8_t dst_mac[6], uint16_t acked_seq);
+esp_err_t packet_build_ack(mesh_packet_t *pkt, uint32_t dst_id, uint16_t acked_seq);
 
 /**
  * @brief Builds a command packet to remotely control an actuator/LED.
  * 
  * @param pkt Output packet buffer.
- * @param dst_mac Destination MAC address.
+ * @param dst_id Destination Node ID or MESH_BROADCAST_ID.
  * @param cmd Command type (mesh_cmd_type_t).
  * @param target_led Target LED ID (0 for D0, 1 for D1).
  * @return esp_err_t ESP_OK on success.
  */
-esp_err_t packet_build_cmd(mesh_packet_t *pkt, const uint8_t dst_mac[6], mesh_cmd_type_t cmd, uint8_t target_led);
+esp_err_t packet_build_cmd(mesh_packet_t *pkt, uint32_t dst_id, mesh_cmd_type_t cmd, uint8_t target_led);
 
 /**
  * @brief Validates raw bytes received from the radio.
  * 
- * Checks magic byte, minimum header length, and advertised payload length.
+ * Checks magic byte, minimum header length, advertised payload length,
+ * and destination filtering (accepts packets destined to MESH_BROADCAST_ID or local Node ID).
  * 
  * @param data Raw byte array received.
  * @param len Length of data in bytes.
  * @param out_pkt Pointer to received mesh_packet_t structure if valid.
- * @return true if packet matches protocol specifications, false otherwise.
+ * @return true if packet matches protocol specifications and is addressed to this node, false otherwise.
  */
 bool packet_validate(const uint8_t *data, int len, const mesh_packet_t **out_pkt);
 

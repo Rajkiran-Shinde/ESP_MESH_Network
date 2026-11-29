@@ -31,14 +31,14 @@ typedef struct __attribute__((packed)) {
 } mesh_cmd_payload_t;
 
 /**
- * @brief Wire-format packet structure exchanged over ESP-NOW
+ * @brief Wire-format packet structure exchanged over ESP-NOW (Stage 3 Node ID enabled)
  */
 typedef struct __attribute__((packed)) {
     uint8_t  magic;                         // Protocol validation byte (0xA5)
     uint8_t  type;                          // Packet type (mesh_pkt_type_t)
     uint16_t seq_num;                       // Monotonic sequence number
-    uint8_t  src_mac[6];                    // Transmitting node MAC
-    uint8_t  dst_mac[6];                    // Destination MAC or broadcast
+    uint32_t src_id;                        // Originating 32-bit Node ID
+    uint32_t dst_id;                        // Destination 32-bit Node ID or MESH_BROADCAST_ID
     uint8_t  payload_len;                   // Length of active payload bytes
     uint8_t  payload[MESH_MAX_PAYLOAD];     // Application payload
 } mesh_packet_t;
@@ -52,5 +52,26 @@ typedef struct {
     int8_t  rssi;                           // Received Signal Strength Indicator (dBm)
     mesh_packet_t packet;                   // Validated packet payload
 } rx_queue_item_t;
+
+/**
+ * @brief Node connectivity status in the neighbor table
+ */
+typedef enum {
+    NODE_STATUS_UNUSED  = 0,
+    NODE_STATUS_ONLINE  = 1,
+    NODE_STATUS_OFFLINE = 2
+} node_status_t;
+
+/**
+ * @brief Neighbor node registry entry
+ */
+typedef struct {
+    uint32_t      node_id;                  // 32-bit FNV-1a Node ID
+    uint8_t       mac[6];                   // Physical 6-byte Wi-Fi STA MAC address
+    int8_t        last_rssi;                // Last observed signal strength (dBm)
+    int64_t       last_seen_ms;             // Timestamp in milliseconds of last valid packet
+    uint32_t      rx_packets;               // Total valid packets received from this node
+    node_status_t status;                   // ONLINE / OFFLINE / UNUSED
+} node_entry_t;
 
 #endif // MESH_TYPES_H

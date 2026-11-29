@@ -7,6 +7,7 @@ idf_component_register(
         "radio/wifi_radio.c"
         "radio/espnow_driver.c"
         "protocol/packet_protocol.c"
+        "identity/node_table.c"
     INCLUDE_DIRS
         "../include"
     REQUIRES
