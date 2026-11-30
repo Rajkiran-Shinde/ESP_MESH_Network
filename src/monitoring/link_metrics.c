@@ -1,6 +1,7 @@
 #include "link_metrics.h"
 #include "config.h"
 
+#include <stdio.h>
 #include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -16,17 +17,14 @@ typedef struct {
     bool     active;
 } pending_probe_t;
 
-typedef struct {
-    uint32_t sender_id;
-    uint32_t rx_count;
-    uint16_t highest_idx;
-    bool     active;
-} probe_rx_tracker_t;
-
 static SemaphoreHandle_t s_metrics_mutex = NULL;
 static link_metrics_t s_metrics[MESH_MAX_NODES];
 static pending_probe_t s_pending_probes[MESH_PROBE_PENDING_MAX];
-static probe_rx_tracker_t s_rx_trackers[MESH_MAX_NODES];
+
+static void link_metrics_window_push(link_metrics_t *m, uint8_t received);
+static void link_metrics_window_record_seq(link_metrics_t *m, uint16_t seq_num);
+static void link_metrics_recompute_pdr(link_metrics_t *m);
+static void link_metrics_recalc_etx(link_metrics_t *m);
 
 static link_metrics_t* find_or_alloc_metrics(uint32_t peer_id)
 {
@@ -76,7 +74,6 @@ esp_err_t link_metrics_init(void)
         s_metrics[i].reverse_pdr = 1.0f;
     }
     memset(s_pending_probes, 0, sizeof(s_pending_probes));
-    memset(s_rx_trackers, 0, sizeof(s_rx_trackers));
     xSemaphoreGive(s_metrics_mutex);
 
     ESP_LOGI(TAG, "Link quality metrics & ETX monitoring initialized");
@@ -143,38 +140,11 @@ float link_metrics_on_probe_rx(uint32_t sender_id, uint16_t seq_num, int8_t rssi
         }
     }
 
-    // 2. Track arrival statistics to compute forward PDR (d_f)
-    probe_rx_tracker_t *tracker = NULL;
-    for (int i = 0; i < MESH_MAX_NODES; i++) {
-        if (s_rx_trackers[i].active && s_rx_trackers[i].sender_id == sender_id) {
-            tracker = &s_rx_trackers[i];
-            break;
-        }
-    }
-    if (tracker == NULL) {
-        for (int i = 0; i < MESH_MAX_NODES; i++) {
-            if (!s_rx_trackers[i].active) {
-                tracker = &s_rx_trackers[i];
-                tracker->sender_id = sender_id;
-                tracker->rx_count = 0;
-                tracker->highest_idx = 0;
-                tracker->active = true;
-                break;
-            }
-        }
-    }
+    // 2. Record this probe's sequence in the sliding forward-PDR window:
+    //    1 received entry + (gap - 1) missed entries; PDR_F is recomputed from the window.
+    link_metrics_window_record_seq(m, seq_num);
 
-    float forward_pdr = 1.0f;
-    if (tracker != NULL) {
-        tracker->rx_count++;
-        // Expected probes tracked based on arrival progression
-        if (tracker->rx_count > tracker->highest_idx) {
-            tracker->highest_idx = (uint16_t)tracker->rx_count;
-        }
-        forward_pdr = (tracker->highest_idx > 0) ? ((float)tracker->rx_count / (float)tracker->highest_idx) : 1.0f;
-        if (forward_pdr > 1.0f) forward_pdr = 1.0f;
-        if (forward_pdr < 0.0f) forward_pdr = 0.0f;
-    }
+    float forward_pdr = m->forward_pdr;
 
     xSemaphoreGive(s_metrics_mutex);
     return forward_pdr;
@@ -241,12 +211,7 @@ void link_metrics_on_probe_ack_rx(uint32_t peer_id, const probe_ack_payload_t *a
     }
 
     // 4. Calculate Bidirectional Expected Transmission Count (ETX)
-    if (m->forward_pdr > 0.01f && m->reverse_pdr > 0.01f) {
-        float etx_calc = 1.0f / (m->forward_pdr * m->reverse_pdr);
-        m->etx = (etx_calc > MESH_ETX_MAX) ? MESH_ETX_MAX : etx_calc;
-    } else {
-        m->etx = MESH_ETX_MAX;
-    }
+    link_metrics_recalc_etx(m);
 
     xSemaphoreGive(s_metrics_mutex);
 }
@@ -267,12 +232,161 @@ void link_metrics_reset_peer(uint32_t peer_id)
         m->avg_rtt_us = 0.0f;
         m->min_rtt_us = 0;
         m->max_rtt_us = 0;
+
+        // Clear the sliding forward-PDR window so the next measurement run starts fresh
+        memset(m->pdr_window, 0, sizeof(m->pdr_window));
+        m->pdr_window_head = 0;
+        m->pdr_window_len = 0;
+        m->last_rx_seq = 0;
+        m->pdr_seq_initialized = false;
+        m->pdr_last_eval_ms = 0;
+    }
+    xSemaphoreGive(s_metrics_mutex);
+}
+
+/** Push one entry (1 = received, 0 = missed) into the per-peer sliding window ring buffer. */
+static void link_metrics_window_push(link_metrics_t *m, uint8_t received)
+{
+    m->pdr_window[m->pdr_window_head] = received;
+    m->pdr_window_head = (uint8_t)((m->pdr_window_head + 1) % MESH_PDR_WINDOW_SIZE);
+    if (m->pdr_window_len < MESH_PDR_WINDOW_SIZE) {
+        m->pdr_window_len++;
+    }
+}
+
+/** Record one inbound sequence number into the sliding window and recompute PDR_F. */
+static void link_metrics_window_record_seq(link_metrics_t *m, uint16_t seq_num)
+{
+    uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
+
+    if (!m->pdr_seq_initialized) {
+        // First packet from this peer: seed the window with a received entry.
+        link_metrics_window_push(m, 1);
+        m->pdr_seq_initialized = true;
+    } else {
+        uint16_t gap = (uint16_t)(seq_num - m->last_rx_seq);
+        if (gap == 0) {
+            // Duplicate / retransmitted sequence: no new delivery information.
+            return;
+        }
+        // (gap - 1) missed packets, then this received packet
+        for (uint16_t g = 1; g < gap; g++) {
+            link_metrics_window_push(m, 0);
+        }
+        link_metrics_window_push(m, 1);
     }
 
+    m->last_rx_seq = seq_num;
+    m->pdr_last_eval_ms = now_ms;
+    link_metrics_recompute_pdr(m);
+}
+
+/** Recompute PDR_F = received entries / total entries in the sliding window. */
+static void link_metrics_recompute_pdr(link_metrics_t *m)
+{
+    if (m->pdr_window_len == 0) {
+        m->forward_pdr = 0.0f;
+        return;
+    }
+    uint32_t received = 0;
+    for (int i = 0; i < (int)m->pdr_window_len; i++) {
+        received += m->pdr_window[i];
+    }
+    m->forward_pdr = (float)received / (float)m->pdr_window_len;
+    if (m->forward_pdr > 1.0f) m->forward_pdr = 1.0f;
+    if (m->forward_pdr < 0.0f) m->forward_pdr = 0.0f;
+}
+
+/** Recompute ETX = 1.0 / (PDR_F * PDR_R); MESH_ETX_INF when either PDR is 0, capped at MESH_ETX_MAX. */
+static void link_metrics_recalc_etx(link_metrics_t *m)
+{
+    if (m->forward_pdr <= 0.0f || m->reverse_pdr <= 0.0f) {
+        m->etx = MESH_ETX_INF;
+    } else {
+        float etx_calc = 1.0f / (m->forward_pdr * m->reverse_pdr);
+        m->etx = (etx_calc > MESH_ETX_MAX) ? MESH_ETX_MAX : etx_calc;
+    }
+}
+
+void link_metrics_record_rx_seq(uint32_t peer_id, uint16_t seq_num)
+{
+    if (peer_id == MESH_INVALID_ID || peer_id == MESH_BROADCAST_ID || s_metrics_mutex == NULL) {
+        return;
+    }
+
+    xSemaphoreTake(s_metrics_mutex, portMAX_DELAY);
+    link_metrics_t *m = find_or_alloc_metrics(peer_id);
+    if (m != NULL) {
+        link_metrics_window_record_seq(m, seq_num);
+        link_metrics_recalc_etx(m);
+    }
+    xSemaphoreGive(s_metrics_mutex);
+}
+
+void link_metrics_maintenance(void)
+{
+    if (s_metrics_mutex == NULL) {
+        return;
+    }
+
+    uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
+
+    xSemaphoreTake(s_metrics_mutex, portMAX_DELAY);
     for (int i = 0; i < MESH_MAX_NODES; i++) {
-        if (s_rx_trackers[i].active && s_rx_trackers[i].sender_id == peer_id) {
-            s_rx_trackers[i].rx_count = 0;
-            s_rx_trackers[i].highest_idx = 0;
+        link_metrics_t *m = &s_metrics[i];
+        if (m->peer_id == MESH_INVALID_ID || !m->pdr_seq_initialized) {
+            continue;
+        }
+
+        // Only silence longer than the expected beacon interval counts as missed intervals
+        uint32_t silence_ms = now_ms - m->pdr_last_eval_ms;
+        if (silence_ms <= MESH_HELLO_INTERVAL_MS) {
+            continue;
+        }
+
+        uint16_t missed_intervals = (uint16_t)(silence_ms / MESH_HELLO_INTERVAL_MS);
+        uint8_t pushed = 0;
+        while (missed_intervals-- > 0 && pushed < MESH_PDR_WINDOW_SIZE) {
+            link_metrics_window_push(m, 0);
+            pushed++;
+        }
+
+        if (pushed > 0) {
+            m->pdr_last_eval_ms += (uint32_t)pushed * MESH_HELLO_INTERVAL_MS;
+            link_metrics_recompute_pdr(m);
+            link_metrics_recalc_etx(m);
+        }
+    }
+    xSemaphoreGive(s_metrics_mutex);
+}
+
+void link_metrics_invalidate_peer(uint32_t peer_id)
+{
+    if (s_metrics_mutex == NULL) {
+        return;
+    }
+
+    xSemaphoreTake(s_metrics_mutex, portMAX_DELAY);
+    for (int i = 0; i < MESH_MAX_NODES; i++) {
+        if (s_metrics[i].peer_id == peer_id) {
+            link_metrics_t *m = &s_metrics[i];
+            m->forward_pdr = 0.0f;
+            m->reverse_pdr = 0.0f;
+            m->etx = MESH_ETX_INF;
+            m->last_rtt_us = 0;
+            m->avg_rtt_us = 0.0f;
+            m->min_rtt_us = 0;
+            m->max_rtt_us = 0;
+            m->probes_sent = 0;
+            m->probe_acks_rx = 0;
+
+            memset(m->pdr_window, 0, sizeof(m->pdr_window));
+            m->pdr_window_head = 0;
+            m->pdr_window_len = 0;
+            m->last_rx_seq = 0;
+            m->pdr_seq_initialized = false;
+            m->pdr_last_eval_ms = 0;
+            break;
         }
     }
     xSemaphoreGive(s_metrics_mutex);
@@ -320,14 +434,26 @@ void link_metrics_print_report(void)
 
     for (int i = 0; i < MESH_MAX_NODES; i++) {
         if (snapshot[i].peer_id != MESH_INVALID_ID) {
-            ESP_LOGI(TAG, " 0x%08lX |   %4d    |  %6.1f  |  %5.1f%% |  %5.1f%% | %6.2f |   %8.1f  | %lu / %lu",
+            char etx_str[16];
+            char rtt_str[16];
+            if (snapshot[i].etx >= MESH_ETX_INF - 0.001f) {
+                snprintf(etx_str, sizeof(etx_str), "%s", "INF");
+            } else {
+                snprintf(etx_str, sizeof(etx_str), "%6.2f", snapshot[i].etx);
+            }
+            if (snapshot[i].avg_rtt_us > 0.0f) {
+                snprintf(rtt_str, sizeof(rtt_str), "%8.1f", snapshot[i].avg_rtt_us);
+            } else {
+                snprintf(rtt_str, sizeof(rtt_str), "%s", "---");
+            }
+            ESP_LOGI(TAG, " 0x%08lX |   %4d    |  %6.1f  |  %5.1f%% |  %5.1f%% |  %s  |   %s  | %lu / %lu",
                      (unsigned long)snapshot[i].peer_id,
                      snapshot[i].last_rssi,
                      snapshot[i].avg_rssi,
                      snapshot[i].forward_pdr * 100.0f,
                      snapshot[i].reverse_pdr * 100.0f,
-                     snapshot[i].etx,
-                     snapshot[i].avg_rtt_us,
+                     etx_str,
+                     rtt_str,
                      (unsigned long)snapshot[i].min_rtt_us,
                      (unsigned long)snapshot[i].max_rtt_us);
         }

@@ -8,9 +8,9 @@ This document serves as the **single source of truth** for all pin mappings, GPI
 
 | Board Pin (Silkscreen) | ESP32-C6 GPIO | Direction | Logical Level | Project Function / Peripherals | Firmware Macro in `pin_config.h` | Target Stage |
 | :---: | :---: | :---: | :---: | :--- | :--- | :---: |
-| **D0** | `GPIO 0` | Output | Active-HIGH (3.3V) | **LED 0** (External Indicator) | `PIN_LED_0` | Stage 1A |
-| **D1** | `GPIO 1` | Output | Active-HIGH (3.3V) | **LED 1** (External Indicator) | `PIN_LED_1` | Stage 1A |
-| **D2** | `GPIO 2` | Input | Active-LOW (0V) | **User Push Button** (Internal Pull-Up) | `PIN_BTN` | Stage 1A |
+| **D0** | `GPIO 0` | Output | Active-HIGH (3.3V) | **Green Status LED** (Deep Sleep indicator; held LOW during Deep Sleep) | `PIN_LED_0` | Stage 1A / Stage 5 |
+| **D1** | `GPIO 1` | Output | Active-HIGH (3.3V) | **BLUE LED** (Beacon heartbeat + `CMD_TOGGLE_BLUE_LED` target) | `PIN_LED_1` | Stage 1A / Stage 4 |
+| **D2** | `GPIO 2` | Input | Active-LOW (0V) | **User Push Button + Deep Sleep Wake** (Internal Pull-Up) | `PIN_BTN` | Stage 1A / Stage 5 |
 | **D3** | `GPIO 21` | Configurable | - | Available GPIO / LP_GPIO21 | - | Unassigned |
 | **D4** | `GPIO 22` | Bi-directional| Open Drain / 3.3V | **I2C SDA** (INA219 Current Sensor) | `PIN_I2C_SDA` | Stage 4 |
 | **D5** | `GPIO 23` | Output (Clock)| Open Drain / 3.3V | **I2C SCL** (INA219 Current Sensor) | `PIN_I2C_SCL` | Stage 4 |
@@ -70,6 +70,14 @@ The Seeed Studio XIAO ESP32-C6 integrates an electronic RF switch allowing firmw
 * **D4 (`GPIO_NUM_22`)**: Designated as `PIN_I2C_SDA` (I2C Serial Data).
 * **D5 (`GPIO_NUM_23`)**: Designated as `PIN_I2C_SCL` (I2C Serial Clock).
 * Used for real-time power profiling, battery voltage monitoring, and current draw measurement in later stages.
+
+---
+
+### 2.5 Deep Sleep GPIO Notes (Stage 5)
+
+* **D0 / `GPIO_NUM_0` (Green Status LED)**: Driven LOW and `gpio_hold_en()` is called before `esp_deep_sleep_start()` so the LED stays off during Deep Sleep. On wake, `gpio_hold_dis()` is called before `led_driver_init()` reconfigures the pin. Fast-blinks (6 cycles @ 50 ms) on both Deep Sleep entry and wake confirmation.
+* **D2 / `GPIO_NUM_2` (Button + Wake)**: Active-LOW input with internal pull-up. Configured as a Deep Sleep wakeup source via `esp_deep_sleep_enable_gpio_wakeup(BIT(GPIO_NUM_2), ESP_GPIO_WAKEUP_GPIO_LOW)`. Serves dual purpose: short press triggers probe burst; 2000 ms press-and-hold enters Deep Sleep.
+> **Hardware Caution**: GPIO 2 is an ESP32-C6 strapping pin. Ensure the button is not held to GND during power-on reset if attempting standard boot mode. During Deep Sleep, the button must be released before `esp_deep_sleep_start()` to avoid immediate re-wake.
 
 ---
 

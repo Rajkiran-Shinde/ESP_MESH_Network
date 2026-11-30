@@ -109,3 +109,67 @@ bool button_wait_for_press(TickType_t ticks_to_wait)
         }
     }
 }
+
+bool button_wait_for_event(TickType_t ticks_to_wait, button_event_t *out_event)
+{
+    if (s_btn_queue == NULL || out_event == NULL) {
+        return false;
+    }
+
+    // 1. Wait for a debounced press (reuses existing debounce logic)
+    if (!button_wait_for_press(ticks_to_wait)) {
+        return false; // Timed out
+    }
+
+    // 2. Button is confirmed active-LOW. Measure how long it stays held.
+    int64_t press_start_us = esp_timer_get_time();
+    int64_t hold_threshold_us = (int64_t)MESH_BTN_LONG_HOLD_MS * 1000LL;
+
+    while (1) {
+        int64_t now_us = esp_timer_get_time();
+        int64_t held_us = now_us - press_start_us;
+
+        // Long-hold threshold reached
+        if (held_us >= hold_threshold_us) {
+            *out_event = BUTTON_EVENT_LONG_HOLD;
+            break;
+        }
+
+        // Released before threshold -> short press
+        if (gpio_get_level(PIN_BTN) != 0) {
+            *out_event = BUTTON_EVENT_SHORT_PRESS;
+            break;
+        }
+
+        // Yield to other FreeRTOS tasks while polling (never busy-loops)
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+
+    // 3. Wait for button release so a single press is not immediately re-triggered
+    while (gpio_get_level(PIN_BTN) == 0) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+
+    // Debounce the release edge
+    vTaskDelay(pdMS_TO_TICKS(MESH_BTN_DEBOUNCE_MS));
+    xQueueReset(s_btn_queue);
+
+    return true;
+}
+
+bool button_verify_hold(uint32_t hold_ms)
+{
+    int64_t start_us = esp_timer_get_time();
+    int64_t target_us = (int64_t)hold_ms * 1000LL;
+
+    while (1) {
+        int64_t now_us = esp_timer_get_time();
+        if ((now_us - start_us) >= target_us) {
+            return true; // Held for the full duration
+        }
+        if (gpio_get_level(PIN_BTN) != 0) {
+            return false; // Released early (accidental tap)
+        }
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+}

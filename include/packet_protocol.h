@@ -52,6 +52,8 @@ esp_err_t packet_build_cmd(mesh_packet_t *pkt, uint32_t dst_id, mesh_cmd_type_t 
 
 /**
  * @brief Builds a link measurement probe packet carrying burst indexing and battery telemetry.
+ * The probe payload's probe_cmd field may carry CMD_TOGGLE_BLUE_LED when the probe is a
+ * button-triggered remote toggle request (Stage 5).
  * 
  * @param pkt Output packet buffer.
  * @param dst_id Destination Node ID or MESH_BROADCAST_ID.

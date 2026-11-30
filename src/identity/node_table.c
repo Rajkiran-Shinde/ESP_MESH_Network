@@ -1,7 +1,9 @@
 #include "node_table.h"
 #include "config.h"
+#include "link_metrics.h"
 #include "espnow_driver.h"
 
+#include <stdio.h>
 #include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -228,7 +230,8 @@ void node_table_refresh_status(void)
         if (s_nodes[i].status == NODE_STATUS_ONLINE) {
             if ((now_ms - s_nodes[i].last_seen_ms) > MESH_NODE_TIMEOUT_MS) {
                 s_nodes[i].status = NODE_STATUS_OFFLINE;
-                ESP_LOGW(TAG, "[NODE OFFLINE] 0x%08lX timed out (Last seen %lld ms ago)",
+                link_metrics_invalidate_peer(s_nodes[i].node_id);
+                ESP_LOGW(TAG, "[NODE OFFLINE] 0x%08lX timed out (Last seen %lld ms ago) - link metrics invalidated",
                          (unsigned long)s_nodes[i].node_id,
                          (long long)(now_ms - s_nodes[i].last_seen_ms));
             }
@@ -264,8 +267,8 @@ void node_table_print_summary(void)
              local_mac[3], local_mac[4], local_mac[5],
              MESH_MAX_NODES);
     ESP_LOGI(TAG, "------------------------------------------------------------------------------------------");
-    ESP_LOGI(TAG, " SLOT |  NODE ID   |        MAC        |  STATUS | RSSI (dBm) | AGE (ms) | RX PACKETS ");
-    ESP_LOGI(TAG, "------------------------------------------------------------------------------------------");
+    ESP_LOGI(TAG, " SLOT |  NODE ID   |        MAC        |  STATUS | RSSI (dBm) | AGE (ms) | RX PACKETS |  PDR_F | PDR_R |   ETX   | RTT AVG(us)");
+    ESP_LOGI(TAG, "--------------------------------------------------------------------------------------------------------------------------");
 
     int active_count = 0;
     int online_count = 0;
@@ -278,8 +281,42 @@ void node_table_print_summary(void)
             }
             int64_t age = now_ms - snapshot[i].last_seen_ms;
             const char *status_str = (snapshot[i].status == NODE_STATUS_ONLINE) ? "ONLINE " : "OFFLINE";
+            bool is_offline = (snapshot[i].status == NODE_STATUS_OFFLINE);
 
-            ESP_LOGI(TAG, "  %02d  | 0x%08lX | %02X:%02X:%02X:%02X:%02X:%02X | %s |    %4d    |  %7lld |   %8lu",
+            // Snapshot link metrics for this peer (OFFLINE peers report invalidated zeros)
+            link_metrics_t m;
+            bool have_metrics = link_metrics_get(snapshot[i].node_id, &m);
+
+            float pdr_f = 0.0f;
+            float pdr_r = 0.0f;
+            char etx_buf[16];
+            char rtt_buf[16];
+            const char *etx_str = "   ---";
+            const char *rtt_str = "   ---";
+
+            if (is_offline) {
+                snprintf(etx_buf, sizeof(etx_buf), "%s", "INF");
+                snprintf(rtt_buf, sizeof(rtt_buf), "%s", "---");
+                etx_str = etx_buf;
+                rtt_str = rtt_buf;
+            } else if (have_metrics) {
+                pdr_f = m.forward_pdr;
+                pdr_r = m.reverse_pdr;
+                if (m.etx >= MESH_ETX_INF - 0.001f) {
+                    snprintf(etx_buf, sizeof(etx_buf), "%s", "INF");
+                } else {
+                    snprintf(etx_buf, sizeof(etx_buf), "%6.2f", m.etx);
+                }
+                if (m.avg_rtt_us > 0.0f) {
+                    snprintf(rtt_buf, sizeof(rtt_buf), "%8.1f", m.avg_rtt_us);
+                } else {
+                    snprintf(rtt_buf, sizeof(rtt_buf), "%s", "---");
+                }
+                etx_str = etx_buf;
+                rtt_str = rtt_buf;
+            }
+
+            ESP_LOGI(TAG, "  %02d  | 0x%08lX | %02X:%02X:%02X:%02X:%02X:%02X | %s |    %4d    |  %7lld |   %8lu | %5.1f%% | %5.1f%% |  %s  |   %s   ",
                      i,
                      (unsigned long)snapshot[i].node_id,
                      snapshot[i].mac[0], snapshot[i].mac[1], snapshot[i].mac[2],
@@ -287,7 +324,11 @@ void node_table_print_summary(void)
                      status_str,
                      snapshot[i].last_rssi,
                      (long long)age,
-                     (unsigned long)snapshot[i].rx_packets);
+                     (unsigned long)snapshot[i].rx_packets,
+                     pdr_f * 100.0f,
+                     pdr_r * 100.0f,
+                     etx_str,
+                     rtt_str);
         }
     }
 

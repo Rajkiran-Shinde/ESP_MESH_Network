@@ -1,3 +1,4 @@
+#include "freertos/task.h"
 #include "led_driver.h"
 #include "pin_config.h"
 
@@ -32,4 +33,14 @@ void led_set(led_id_t id, bool on)
 void led_toggle(led_id_t id)
 {
     led_set(id, !s_led_state[id]);
+}
+
+void led_fast_blink(led_id_t id, int cycles, int interval_ms)
+{
+    for (int i = 0; i < cycles; i++) {
+        led_set(id, true);   // Turn LED ON
+        vTaskDelay(pdMS_TO_TICKS(interval_ms));
+        led_set(id, false);  // Turn LED OFF
+        vTaskDelay(pdMS_TO_TICKS(interval_ms));
+    }
 }

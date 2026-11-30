@@ -1,9 +1,12 @@
 #include <stdio.h>
 #include <string.h>
+#include <stddef.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_timer.h"
 #include "esp_log.h"
+#include "esp_sleep.h"
+#include "driver/gpio.h"
 
 #include "config.h"
 #include "mesh_types.h"
@@ -14,6 +17,8 @@
 #include "ina219_driver.h"
 #include "wifi_radio.h"
 #include "espnow_driver.h"
+#include "esp_now.h"
+#include "esp_wifi.h"
 #include "packet_protocol.h"
 #include "node_table.h"
 #include "link_metrics.h"
@@ -38,6 +43,13 @@ static void radio_rx_task(void *pvParameters)
             // Update node identity table and link RSSI tracking on every valid frame
             node_table_upsert(pkt->src_id, item.src_mac, item.rssi);
             link_metrics_record_rx_rssi(pkt->src_id, item.rssi);
+
+            // Track forward PDR via the sliding sequence window for every valid inbound
+            // packet (HELLO/DATA/CMD/ACK). PROBE packets track their own sequence inside
+            // link_metrics_on_probe_rx() to avoid double counting.
+            if (pkt->type != PKT_TYPE_PROBE) {
+                link_metrics_record_rx_seq(pkt->src_id, pkt->seq_num);
+            }
 
             switch (pkt->type) {
                 case PKT_TYPE_HELLO: {
@@ -105,6 +117,16 @@ static void radio_rx_task(void *pvParameters)
                 }
 
                 case PKT_TYPE_PROBE: {
+                    // Remote command carried inside the probe payload (Stage 5):
+                    // CMD_TOGGLE_BLUE_LED -> toggle the onboard BLUE LED (LED_ID_1 / D1), then ACK as usual.
+                    if (pkt->payload_len >= (uint8_t)(offsetof(probe_payload_t, probe_cmd) + 1)) {
+                        const probe_payload_t *probe_rx = (const probe_payload_t *)pkt->payload;
+                        if (probe_rx->probe_cmd == CMD_TOGGLE_BLUE_LED) {
+                            led_toggle(LED_ID_1);
+                            ESP_LOGI(TAG, "[PROBE RX] CMD_TOGGLE_BLUE_LED received -> toggled onboard BLUE LED (LED_ID_1)");
+                        }
+                    }
+
                     // 1. Process received probe and calculate forward PDR (d_f)
                     float forward_pdr = link_metrics_on_probe_rx(pkt->src_id, pkt->seq_num, item.rssi);
 
@@ -164,7 +186,7 @@ static void radio_rx_task(void *pvParameters)
 
 /**
  * @brief Task 2: Beacon Heartbeat & Discovery Task
- * Periodically broadcasts HELLO discovery beacons and pulses LED_0 as a heartbeat.
+ * Periodically broadcasts HELLO discovery beacons and pulses LED_1 (BLUE) as a heartbeat.
  */
 static void beacon_task(void *pvParameters)
 {
@@ -180,10 +202,10 @@ static void beacon_task(void *pvParameters)
                      (unsigned long)node_table_get_local_id());
         }
 
-        // Pulse LED_ID_0 briefly to indicate node active heartbeat
-        led_set(LED_ID_0, true);
+        // Pulse LED_ID_1 (BLUE) briefly to indicate node active heartbeat
+        led_set(LED_ID_1, true);
         vTaskDelay(pdMS_TO_TICKS(MESH_BEACON_PULSE_MS));
-        led_set(LED_ID_0, false);
+        led_set(LED_ID_1, false);
 
         vTaskDelay(pdMS_TO_TICKS(MESH_HELLO_INTERVAL_MS - MESH_BEACON_PULSE_MS));
     }
@@ -202,49 +224,94 @@ static void button_task(void *pvParameters)
     mesh_packet_t probe_pkt;
 
     while (1) {
-        // Block indefinitely until physical button press is detected & debounced
-        if (button_wait_for_press(portMAX_DELAY)) {
-            bool has_peer = node_table_get_first_online(&peer);
+        button_event_t evt = BUTTON_EVENT_SHORT_PRESS;
 
-            if (has_peer) {
-                ESP_LOGI(TAG, "[BTN PRESSED] Starting %d-packet measurement probe burst to Node 0x%08lX...",
-                         MESH_PROBE_BURST_COUNT, (unsigned long)peer.node_id);
+        // Block indefinitely until physical button press is detected, debounced,
+        // and classified as SHORT_PRESS or LONG_HOLD.
+        if (!button_wait_for_event(portMAX_DELAY, &evt)) {
+            continue;
+        }
 
-                // Sample local telemetry
-                battery_telemetry_t bat;
-                ina219_read(&bat);
+        if (evt == BUTTON_EVENT_LONG_HOLD) {
+            // ---- Enter Deep Sleep ----
+            ESP_LOGW(TAG, "[BTN LONG HOLD] Entering Deep Sleep. Wake on D2 (hold %d ms).",
+                     MESH_BTN_LONG_HOLD_MS);
 
-                uint32_t batch_id = (uint32_t)(esp_timer_get_time() & 0xFFFFFFFF);
-                link_metrics_reset_peer(peer.node_id);
+            // Stop mesh/ESP-NOW/Wi-Fi before sleep. esp_deep_sleep_start() never
+            // returns (chip resets on wake), so all FreeRTOS tasks are terminated.
+            esp_now_deinit();
+            esp_wifi_stop();
 
-                for (uint16_t i = 1; i <= MESH_PROBE_BURST_COUNT; i++) {
-                    probe_payload_t probe_data = {
-                        .probe_batch_id = batch_id,
-                        .probe_idx = i,
-                        .probe_total = MESH_PROBE_BURST_COUNT,
-                        .bus_voltage_mv = (uint16_t)(bat.bus_voltage_v * 1000.0f),
-                        .current_ma = (int16_t)bat.current_ma
-                    };
+            // Indicate entering Deep Sleep by pulsing Green LED (D0) 6 times
+            for (uint8_t i = 0; i < 6; i++) {
+                led_set(LED_ID_0, true);
+                vTaskDelay(pdMS_TO_TICKS(25));
+                led_set(LED_ID_0, false);
+                vTaskDelay(pdMS_TO_TICKS(25));
+            }
 
-                    if (packet_build_probe(&probe_pkt, peer.node_id, &probe_data) == ESP_OK) {
-                        link_metrics_record_probe_tx(peer.node_id, probe_pkt.seq_num);
-                        espnow_driver_send(peer.mac, &probe_pkt);
-                    }
+            // Wait for button release so it does not immediately re-trigger wakeup
+            while (gpio_get_level(PIN_BTN) == 0) {
+                vTaskDelay(pdMS_TO_TICKS(10));
+            }
+            vTaskDelay(pdMS_TO_TICKS(MESH_BTN_DEBOUNCE_MS));
 
-                    // Non-blocking wait between probes (yields CPU to FreeRTOS)
-                    vTaskDelay(pdMS_TO_TICKS(MESH_PROBE_BURST_INTERVAL_MS));
+            // Hold D0 (Green LED) low during Deep Sleep
+            led_set(LED_ID_0, false);
+            gpio_hold_en(PIN_LED_0);
+
+            // Enable GPIO wakeup on D2 (active-LOW button)
+            esp_deep_sleep_enable_gpio_wakeup(BIT(PIN_BTN), ESP_GPIO_WAKEUP_GPIO_LOW);
+
+            ESP_LOGI(TAG, "Deep Sleep enabled. Calling esp_deep_sleep_start()...");
+            esp_deep_sleep_start(); // Never returns
+
+            // Unreachable
+            continue;
+        }
+
+        // ---- Short press: normal probe burst ----
+        bool has_peer = node_table_get_first_online(&peer);
+
+        if (has_peer) {
+            ESP_LOGI(TAG, "[BTN PRESSED] Starting %d-packet measurement probe burst to Node 0x%08lX (probe #1 carries CMD_TOGGLE_BLUE_LED -> remote BLUE LED toggle)...",
+                     MESH_PROBE_BURST_COUNT, (unsigned long)peer.node_id);
+
+            // Sample local telemetry
+            battery_telemetry_t bat;
+            ina219_read(&bat);
+
+            uint32_t batch_id = (uint32_t)(esp_timer_get_time() & 0xFFFFFFFF);
+            link_metrics_reset_peer(peer.node_id);
+
+            for (uint16_t i = 1; i <= MESH_PROBE_BURST_COUNT; i++) {
+                probe_payload_t probe_data = {
+                    .probe_batch_id = batch_id,
+                    .probe_idx = i,
+                    .probe_total = MESH_PROBE_BURST_COUNT,
+                    .bus_voltage_mv = (uint16_t)(bat.bus_voltage_v * 1000.0f),
+                    .current_ma = (int16_t)bat.current_ma,
+                    .probe_cmd = (i == 1) ? CMD_TOGGLE_BLUE_LED : 0x00  // Probe #1 carries the remote BLUE LED toggle
+                };
+
+                if (packet_build_probe(&probe_pkt, peer.node_id, &probe_data) == ESP_OK) {
+                    link_metrics_record_probe_tx(peer.node_id, probe_pkt.seq_num);
+                    espnow_driver_send(peer.mac, &probe_pkt);
                 }
 
-                ESP_LOGI(TAG, "[PROBE BURST COMPLETE] %d probes dispatched to Node 0x%08lX",
-                         MESH_PROBE_BURST_COUNT, (unsigned long)peer.node_id);
-            } else {
-                // Fallback: broadcast a single command toggle
-                mesh_packet_t cmd_pkt;
-                const uint8_t broadcast_mac[6] = MESH_BROADCAST_MAC;
-                if (packet_build_cmd(&cmd_pkt, MESH_BROADCAST_ID, CMD_TOGGLE_LED, 1) == ESP_OK) {
-                    espnow_driver_send(broadcast_mac, &cmd_pkt);
-                    ESP_LOGI(TAG, "[BTN PRESSED] Sent CMD to BROADCAST (no peer online yet) seq=%u", cmd_pkt.seq_num);
-                }
+                // Non-blocking wait between probes (yields CPU to FreeRTOS)
+                vTaskDelay(pdMS_TO_TICKS(MESH_PROBE_BURST_INTERVAL_MS));
+            }
+
+            ESP_LOGI(TAG, "[PROBE BURST COMPLETE] %d probes dispatched to Node 0x%08lX",
+                     MESH_PROBE_BURST_COUNT, (unsigned long)peer.node_id);
+        } else {
+            // Fallback: broadcast a single command toggle
+            mesh_packet_t cmd_pkt;
+            const uint8_t broadcast_mac[6] = MESH_BROADCAST_MAC;
+            if (packet_build_cmd(&cmd_pkt, MESH_BROADCAST_ID, CMD_TOGGLE_LED, 1) == ESP_OK) {
+                espnow_driver_send(broadcast_mac, &cmd_pkt);
+                ESP_LOGI(TAG, "[BTN PRESSED] Sent CMD to BROADCAST (no peer online yet) seq=%u", cmd_pkt.seq_num);
             }
         }
     }
@@ -263,10 +330,13 @@ static void housekeeping_task(void *pvParameters)
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(MESH_STATUS_CHECK_MS));
 
-        // 1. Evaluate node timeouts (mark nodes >10s inactive as OFFLINE)
+        // 1. Evaluate node timeouts (mark nodes >10s inactive as OFFLINE) and invalidate stale link metrics
         node_table_refresh_status();
 
-        // 2. Read and log local battery telemetry if sensor is present
+        // 2. Age the sliding PDR windows of silent peers so PDR_F decays toward 0.0% and ETX refreshes toward INF
+        link_metrics_maintenance();
+
+        // 3. Read and log local battery telemetry if sensor is present
         battery_telemetry_t bat;
         ina219_read(&bat);
         if (bat.sensor_present) {
@@ -274,7 +344,7 @@ static void housekeeping_task(void *pvParameters)
                      bat.bus_voltage_v, bat.shunt_voltage_mv, bat.current_ma, bat.power_mw);
         }
 
-        // 3. Print formatted summaries every ~6 seconds (every 3 iterations)
+        // 4. Print formatted summaries every ~6 seconds (every 3 iterations)
         if (++iteration % 3 == 0) {
             node_table_print_summary();
             link_metrics_print_report();
@@ -284,9 +354,35 @@ static void housekeeping_task(void *pvParameters)
 
 void app_main(void)
 {
+    // --- Deep Sleep wake confirmation state machine ---
+    // Runs before any driver init. On a GPIO wakeup from Deep Sleep, require D2
+    // held for the full MESH_BTN_LONG_HOLD_MS before entering Active mode;
+    // accidental taps return to Deep Sleep.
+    esp_sleep_wakeup_cause_t wake_cause = esp_sleep_get_wakeup_cause();
+    if (wake_cause == ESP_SLEEP_WAKEUP_GPIO) {
+        bool hold_ok = button_verify_hold(MESH_BTN_LONG_HOLD_MS);
+        if (!hold_ok) {
+            // Released early (accidental tap): re-arm wake and return to Deep Sleep
+            ESP_LOGW(TAG, "[WAKE] Hold not confirmed - returning to Deep Sleep");
+            esp_deep_sleep_enable_gpio_wakeup(BIT(PIN_BTN), ESP_GPIO_WAKEUP_GPIO_LOW);
+            esp_deep_sleep_start(); // Never returns
+        }
+
+        // Hold confirmed: release GPIO hold on D0 so led_driver_init can reconfigure it
+        gpio_hold_dis(PIN_LED_0);
+        // Fast-blink Green LED (D0) 6 cycles @ 50ms to confirm Active mode
+        led_fast_blink(LED_ID_0, 6, 50);
+        // Wait for button release before continuing normal init
+        while (gpio_get_level(PIN_BTN) == 0) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+        vTaskDelay(pdMS_TO_TICKS(MESH_BTN_DEBOUNCE_MS));
+        ESP_LOGI(TAG, "[WAKE] Hold confirmed - entering Active mode");
+    }
+
     ESP_LOGI(TAG, "==================================================");
-    ESP_LOGI(TAG, " MeshNet V1.0 - Stage 4: Measurement System       ");
-    ESP_LOGI(TAG, " ESP-IDF v5.5 | ETX, PDR, RTT & INA219 Telemetry  ");
+    ESP_LOGI(TAG, " MeshNet V1.0 - Stage 5: Deep Sleep Wake          ");
+    ESP_LOGI(TAG, " ESP-IDF v5.5 | PDR/ETX, Probe, Deep Sleep Wake   ");
     ESP_LOGI(TAG, "==================================================");
 
     // 1. Initialize Layer 1 hardware drivers

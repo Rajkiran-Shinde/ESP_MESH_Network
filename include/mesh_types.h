@@ -21,7 +21,8 @@ typedef enum {
  * @brief Commands supported within PKT_TYPE_CMD packets
  */
 typedef enum {
-    CMD_TOGGLE_LED = 0x01   // Toggle state of target LED
+    CMD_TOGGLE_LED = 0x01,       // Toggle state of target LED (target_led: 0=LED_ID_0, 1=LED_ID_1, 2=LED_ID_BLUE)
+    CMD_TOGGLE_BLUE_LED = 0x02   // Toggle onboard BLUE LED (carried inside PKT_TYPE_PROBE probe_cmd)
 } mesh_cmd_type_t;
 
 /**
@@ -29,7 +30,7 @@ typedef enum {
  */
 typedef struct __attribute__((packed)) {
     uint8_t cmd_type;       // mesh_cmd_type_t
-    uint8_t target_led;     // 0 for LED_ID_0, 1 for LED_ID_1
+    uint8_t target_led;     // 0 for LED_ID_0, 1 for LED_ID_1, 2 for LED_ID_BLUE
 } mesh_cmd_payload_t;
 
 /**
@@ -41,6 +42,8 @@ typedef struct __attribute__((packed)) {
     uint16_t probe_total;       // Total probes in this measurement burst
     uint16_t bus_voltage_mv;    // Local battery/bus voltage in millivolts
     int16_t  current_ma;        // Local current draw in milliamperes
+    uint8_t  probe_cmd;         // mesh_cmd_type_t command carried inside the probe
+                                // (0 = none, CMD_TOGGLE_BLUE_LED = toggle remote BLUE LED)
 } probe_payload_t;
 
 /**
@@ -114,6 +117,14 @@ typedef struct {
     float    avg_rtt_us;                    // Running average RTT in microseconds
     uint32_t min_rtt_us;                    // Minimum observed RTT in microseconds
     uint32_t max_rtt_us;                    // Maximum observed RTT in microseconds
+
+    /* Stage 5: Sliding-window forward PDR tracking (last N expected packets from this peer) */
+    uint16_t pdr_window[MESH_PDR_WINDOW_SIZE]; // ring buffer: 1 = received, 0 = missed
+    uint8_t  pdr_window_head;                  // ring-buffer write index
+    uint8_t  pdr_window_len;                   // valid entries in window (0 .. MESH_PDR_WINDOW_SIZE)
+    uint16_t last_rx_seq;                      // last forward sequence number observed from this peer
+    bool     pdr_seq_initialized;              // true once the first inbound packet was seen
+    uint32_t pdr_last_eval_ms;                 // last time the window was advanced (rx or maintenance, ms)
 } link_metrics_t;
 
 /**

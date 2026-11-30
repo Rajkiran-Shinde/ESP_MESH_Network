@@ -26,6 +26,7 @@
 // Timing parameters (in milliseconds)
 #define MESH_HELLO_INTERVAL_MS         3000
 #define MESH_BTN_DEBOUNCE_MS           50
+#define MESH_BTN_LONG_HOLD_MS          2000       // Press-and-hold threshold (ms) to enter Deep Sleep
 #define MESH_BEACON_PULSE_MS           50
 
 // Stage 4: Measurement System & Link Metrics Configuration
@@ -37,6 +38,10 @@
 #define MESH_ETX_MAX                   99.9f       // Maximum clamped ETX value
 #define MESH_PROBE_BURST_COUNT         20          // Number of packets in a button-triggered probe burst
 #define MESH_PROBE_BURST_INTERVAL_MS   50          // Delay between burst probes (50ms)
+
+// Stage 4/5: Forward PDR sliding window & ETX sentinels
+#define MESH_PDR_WINDOW_SIZE           20          // Sliding-window depth: last N expected packets per peer for PDR_F
+#define MESH_ETX_INF                   99.99f      // ETX sentinel when the link is dead (either PDR approaches 0)
 
 // Broadcast MAC address
 #define MESH_BROADCAST_MAC             {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}
