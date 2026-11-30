@@ -66,6 +66,16 @@ esp_err_t packet_build_cmd(mesh_packet_t *pkt, uint32_t dst_id, mesh_cmd_type_t 
     return packet_build(pkt, PKT_TYPE_CMD, dst_id, &cmd_payload, sizeof(cmd_payload));
 }
 
+esp_err_t packet_build_probe(mesh_packet_t *pkt, uint32_t dst_id, const probe_payload_t *probe_data)
+{
+    return packet_build(pkt, PKT_TYPE_PROBE, dst_id, probe_data, sizeof(probe_payload_t));
+}
+
+esp_err_t packet_build_probe_ack(mesh_packet_t *pkt, uint32_t dst_id, const probe_ack_payload_t *ack_data)
+{
+    return packet_build(pkt, PKT_TYPE_PROBE_ACK, dst_id, ack_data, sizeof(probe_ack_payload_t));
+}
+
 bool packet_validate(const uint8_t *data, int len, const mesh_packet_t **out_pkt)
 {
     const size_t header_len = offsetof(mesh_packet_t, payload);

@@ -2,6 +2,7 @@
 #include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "esp_timer.h"
 #include "esp_log.h"
 
 #include "config.h"
@@ -10,17 +11,19 @@
 #include "led_driver.h"
 #include "antenna_driver.h"
 #include "button_driver.h"
+#include "ina219_driver.h"
 #include "wifi_radio.h"
 #include "espnow_driver.h"
 #include "packet_protocol.h"
 #include "node_table.h"
+#include "link_metrics.h"
 
 static const char *TAG = "MESH_MAIN";
 
 /**
  * @brief Task 1: Dedicated Radio Receive Task
- * Blocks on the ESP-NOW RX queue. Continuously registers/updates neighbor identity,
- * processes remote commands, and returns explicit acknowledgements.
+ * Blocks on the ESP-NOW RX queue. Continuously updates neighbor identity,
+ * processes remote commands, and handles probe/probe-ACK measurement exchanges.
  */
 static void radio_rx_task(void *pvParameters)
 {
@@ -28,12 +31,13 @@ static void radio_rx_task(void *pvParameters)
     rx_queue_item_t item;
 
     while (1) {
-        // Non-polling: Blocks indefinitely until an incoming packet arrives from the ISR/callback
+        // Non-polling: Blocks indefinitely until an incoming packet arrives from the callback
         if (espnow_driver_receive(&item, portMAX_DELAY)) {
             const mesh_packet_t *pkt = &item.packet;
 
-            // Update node identity, RSSI, and last-seen activity in the neighbor table
+            // Update node identity table and link RSSI tracking on every valid frame
             node_table_upsert(pkt->src_id, item.src_mac, item.rssi);
+            link_metrics_record_rx_rssi(pkt->src_id, item.rssi);
 
             switch (pkt->type) {
                 case PKT_TYPE_HELLO: {
@@ -62,13 +66,12 @@ static void radio_rx_task(void *pvParameters)
                         }
                     }
 
-                    // Send back explicit ACK echoing the received sequence number to the sender Node ID
+                    // Send back explicit ACK echoing sequence number
                     mesh_packet_t ack_pkt;
                     if (packet_build_ack(&ack_pkt, pkt->src_id, pkt->seq_num) == ESP_OK) {
                         espnow_driver_send(item.src_mac, &ack_pkt);
                         ESP_LOGI(TAG, "[ACK TX] Sent ACK for seq=%u to Node 0x%08lX",
-                                 pkt->seq_num,
-                                 (unsigned long)pkt->src_id);
+                                 pkt->seq_num, (unsigned long)pkt->src_id);
                     }
                     break;
                 }
@@ -84,8 +87,7 @@ static void radio_rx_task(void *pvParameters)
                     if (packet_build_ack(&ack_pkt, pkt->src_id, pkt->seq_num) == ESP_OK) {
                         espnow_driver_send(item.src_mac, &ack_pkt);
                         ESP_LOGI(TAG, "[ACK TX] Sent ACK for seq=%u to Node 0x%08lX",
-                                 pkt->seq_num,
-                                 (unsigned long)pkt->src_id);
+                                 pkt->seq_num, (unsigned long)pkt->src_id);
                     }
                     break;
                 }
@@ -102,6 +104,55 @@ static void radio_rx_task(void *pvParameters)
                     break;
                 }
 
+                case PKT_TYPE_PROBE: {
+                    // 1. Process received probe and calculate forward PDR (d_f)
+                    float forward_pdr = link_metrics_on_probe_rx(pkt->src_id, pkt->seq_num, item.rssi);
+
+                    // 2. Read local power telemetry to piggyback on the probe response
+                    battery_telemetry_t bat;
+                    ina219_read(&bat);
+
+                    // 3. Construct probe acknowledgement payload
+                    probe_ack_payload_t ack_payload = {
+                        .echoed_seq_num = pkt->seq_num,
+                        .rx_rssi_at_peer = item.rssi,
+                        .peer_forward_pdr = forward_pdr,
+                        .peer_bus_voltage_mv = (uint16_t)(bat.bus_voltage_v * 1000.0f),
+                        .peer_current_ma = (int16_t)bat.current_ma
+                    };
+
+                    // 4. Send back PROBE_ACK
+                    mesh_packet_t probe_ack_pkt;
+                    if (packet_build_probe_ack(&probe_ack_pkt, pkt->src_id, &ack_payload) == ESP_OK) {
+                        espnow_driver_send(item.src_mac, &probe_ack_pkt);
+                        ESP_LOGI(TAG, "[PROBE RX] seq=%u from Node 0x%08lX (RSSI: %d dBm, PDR_F: %.1f%%) -> Sent PROBE_ACK",
+                                 pkt->seq_num, (unsigned long)pkt->src_id, item.rssi, forward_pdr * 100.0f);
+                    }
+                    break;
+                }
+
+                case PKT_TYPE_PROBE_ACK: {
+                    if (pkt->payload_len >= sizeof(probe_ack_payload_t)) {
+                        const probe_ack_payload_t *ack_data = (const probe_ack_payload_t *)pkt->payload;
+                        link_metrics_on_probe_ack_rx(pkt->src_id, ack_data, item.rssi);
+
+                        link_metrics_t m;
+                        if (link_metrics_get(pkt->src_id, &m)) {
+                            ESP_LOGI(TAG, "[PROBE_ACK RX] seq=%u from Node 0x%08lX | RTT: %lu us (avg: %.1f) | Local RSSI: %d dBm | Peer RSSI: %d dBm | PDR_F: %.1f%% | PDR_R: %.1f%% | ETX: %.2f",
+                                     pkt->seq_num,
+                                     (unsigned long)pkt->src_id,
+                                     (unsigned long)m.last_rtt_us,
+                                     m.avg_rtt_us,
+                                     item.rssi,
+                                     ack_data->rx_rssi_at_peer,
+                                     m.forward_pdr * 100.0f,
+                                     m.reverse_pdr * 100.0f,
+                                     m.etx);
+                        }
+                    }
+                    break;
+                }
+
                 default:
                     ESP_LOGW(TAG, "Unknown packet type 0x%02X from Node 0x%08lX",
                              pkt->type, (unsigned long)pkt->src_id);
@@ -113,7 +164,7 @@ static void radio_rx_task(void *pvParameters)
 
 /**
  * @brief Task 2: Beacon Heartbeat & Discovery Task
- * Periodically broadcasts HELLO beacons containing the local Node ID and pulses LED_0 as a heartbeat.
+ * Periodically broadcasts HELLO discovery beacons and pulses LED_0 as a heartbeat.
  */
 static void beacon_task(void *pvParameters)
 {
@@ -122,10 +173,9 @@ static void beacon_task(void *pvParameters)
     mesh_packet_t hello_pkt;
 
     while (1) {
-        // Construct and transmit broadcast discovery beacon
         if (packet_build(&hello_pkt, PKT_TYPE_HELLO, MESH_BROADCAST_ID, NULL, 0) == ESP_OK) {
             espnow_driver_send(broadcast_mac, &hello_pkt);
-            ESP_LOGI(TAG, "[BEACON TX] Broadcast HELLO seq=%u from Local Node 0x%08lX",
+            ESP_LOGI(TAG, "[BEACON TX] Broadcast HELLO seq=%u from Node 0x%08lX",
                      hello_pkt.seq_num,
                      (unsigned long)node_table_get_local_id());
         }
@@ -135,22 +185,21 @@ static void beacon_task(void *pvParameters)
         vTaskDelay(pdMS_TO_TICKS(MESH_BEACON_PULSE_MS));
         led_set(LED_ID_0, false);
 
-        // Sleep until next beacon cycle
         vTaskDelay(pdMS_TO_TICKS(MESH_HELLO_INTERVAL_MS - MESH_BEACON_PULSE_MS));
     }
 }
 
 /**
- * @brief Task 3: Interrupt-Driven Button Actuator Task
+ * @brief Task 3: Interrupt-Driven Button & Measurement Probe Burst Task
  * Event-driven with zero polling: blocks on button_wait_for_press(portMAX_DELAY).
- * Targets the first available online peer in the node table (or falls back to broadcast).
+ * When pressed, dispatches a non-blocking 20-packet probe burst (50ms interval)
+ * to measure RTT, PDR, ETX, and RSSI live.
  */
 static void button_task(void *pvParameters)
 {
     ESP_LOGI(TAG, "button_task started (Interrupt-driven, Priority 4)");
-    mesh_packet_t cmd_pkt;
-    const uint8_t broadcast_mac[6] = MESH_BROADCAST_MAC;
     node_entry_t peer;
+    mesh_packet_t probe_pkt;
 
     while (1) {
         // Block indefinitely until physical button press is detected & debounced
@@ -158,21 +207,43 @@ static void button_task(void *pvParameters)
             bool has_peer = node_table_get_first_online(&peer);
 
             if (has_peer) {
-                // Unicast target to the first active neighbor
-                if (packet_build_cmd(&cmd_pkt, peer.node_id, CMD_TOGGLE_LED, 1) == ESP_OK) {
-                    espnow_driver_send(peer.mac, &cmd_pkt);
-                    ESP_LOGI(TAG, "[BTN PRESSED] Sent CMD (Toggle LED1) seq=%u to UNICAST Node 0x%08lX (MAC=%02X:%02X:%02X:%02X:%02X:%02X)",
-                             cmd_pkt.seq_num,
-                             (unsigned long)peer.node_id,
-                             peer.mac[0], peer.mac[1], peer.mac[2],
-                             peer.mac[3], peer.mac[4], peer.mac[5]);
+                ESP_LOGI(TAG, "[BTN PRESSED] Starting %d-packet measurement probe burst to Node 0x%08lX...",
+                         MESH_PROBE_BURST_COUNT, (unsigned long)peer.node_id);
+
+                // Sample local telemetry
+                battery_telemetry_t bat;
+                ina219_read(&bat);
+
+                uint32_t batch_id = (uint32_t)(esp_timer_get_time() & 0xFFFFFFFF);
+                link_metrics_reset_peer(peer.node_id);
+
+                for (uint16_t i = 1; i <= MESH_PROBE_BURST_COUNT; i++) {
+                    probe_payload_t probe_data = {
+                        .probe_batch_id = batch_id,
+                        .probe_idx = i,
+                        .probe_total = MESH_PROBE_BURST_COUNT,
+                        .bus_voltage_mv = (uint16_t)(bat.bus_voltage_v * 1000.0f),
+                        .current_ma = (int16_t)bat.current_ma
+                    };
+
+                    if (packet_build_probe(&probe_pkt, peer.node_id, &probe_data) == ESP_OK) {
+                        link_metrics_record_probe_tx(peer.node_id, probe_pkt.seq_num);
+                        espnow_driver_send(peer.mac, &probe_pkt);
+                    }
+
+                    // Non-blocking wait between probes (yields CPU to FreeRTOS)
+                    vTaskDelay(pdMS_TO_TICKS(MESH_PROBE_BURST_INTERVAL_MS));
                 }
+
+                ESP_LOGI(TAG, "[PROBE BURST COMPLETE] %d probes dispatched to Node 0x%08lX",
+                         MESH_PROBE_BURST_COUNT, (unsigned long)peer.node_id);
             } else {
-                // No online peer yet: broadcast command
+                // Fallback: broadcast a single command toggle
+                mesh_packet_t cmd_pkt;
+                const uint8_t broadcast_mac[6] = MESH_BROADCAST_MAC;
                 if (packet_build_cmd(&cmd_pkt, MESH_BROADCAST_ID, CMD_TOGGLE_LED, 1) == ESP_OK) {
                     espnow_driver_send(broadcast_mac, &cmd_pkt);
-                    ESP_LOGI(TAG, "[BTN PRESSED] Sent CMD (Toggle LED1) seq=%u to BROADCAST (no peer online yet)",
-                             cmd_pkt.seq_num);
+                    ESP_LOGI(TAG, "[BTN PRESSED] Sent CMD to BROADCAST (no peer online yet) seq=%u", cmd_pkt.seq_num);
                 }
             }
         }
@@ -180,9 +251,9 @@ static void button_task(void *pvParameters)
 }
 
 /**
- * @brief Task 4: Node Table Housekeeping & Summary Task
- * Runs every MESH_STATUS_CHECK_MS (2s) to transition inactive nodes to OFFLINE,
- * and prints a formatted summary table every ~6 seconds.
+ * @brief Task 4: Node Table Housekeeping & Link Metrics Summary Task
+ * Runs every MESH_STATUS_CHECK_MS (2s) to evaluate node health and print
+ * periodic summary tables and battery telemetry.
  */
 static void housekeeping_task(void *pvParameters)
 {
@@ -195,9 +266,18 @@ static void housekeeping_task(void *pvParameters)
         // 1. Evaluate node timeouts (mark nodes >10s inactive as OFFLINE)
         node_table_refresh_status();
 
-        // 2. Print formatted node table summary every ~6 seconds (every 3 iterations)
+        // 2. Read and log local battery telemetry if sensor is present
+        battery_telemetry_t bat;
+        ina219_read(&bat);
+        if (bat.sensor_present) {
+            ESP_LOGI(TAG, "[POWER] Bus: %.2f V | Shunt: %.2f mV | Current: %.1f mA | Power: %.1f mW",
+                     bat.bus_voltage_v, bat.shunt_voltage_mv, bat.current_ma, bat.power_mw);
+        }
+
+        // 3. Print formatted summaries every ~6 seconds (every 3 iterations)
         if (++iteration % 3 == 0) {
             node_table_print_summary();
+            link_metrics_print_report();
         }
     }
 }
@@ -205,14 +285,15 @@ static void housekeeping_task(void *pvParameters)
 void app_main(void)
 {
     ESP_LOGI(TAG, "==================================================");
-    ESP_LOGI(TAG, " MeshNet V1.0 - Stage 3: Node Identity Table      ");
-    ESP_LOGI(TAG, " Seeed XIAO ESP32-C6 | FNV-1a Hash & Mutex Safe   ");
+    ESP_LOGI(TAG, " MeshNet V1.0 - Stage 4: Measurement System       ");
+    ESP_LOGI(TAG, " ESP-IDF v5.5 | ETX, PDR, RTT & INA219 Telemetry  ");
     ESP_LOGI(TAG, "==================================================");
 
-    // 1. Initialize hardware drivers
+    // 1. Initialize Layer 1 hardware drivers
     led_driver_init();
     ESP_ERROR_CHECK(antenna_driver_init(ANTENNA_ONBOARD_PCB));
     ESP_ERROR_CHECK(button_driver_init());
+    ESP_ERROR_CHECK(ina219_driver_init());
 
     // 2. Initialize Wi-Fi radio on fixed channel
     ESP_ERROR_CHECK(wifi_radio_init(MESH_WIFI_CHANNEL));
@@ -222,25 +303,30 @@ void app_main(void)
     wifi_radio_get_mac(my_mac);
     ESP_ERROR_CHECK(node_table_init(my_mac));
 
-    // 4. Initialize ESP-NOW driver & broadcast peer
+    // 4. Initialize ESP-NOW radio driver
     ESP_ERROR_CHECK(espnow_driver_init());
 
-    // 5. Print diagnostic banner
+    // 5. Initialize Link Metrics & ETX tracking
+    ESP_ERROR_CHECK(link_metrics_init());
+
+    // 6. Print diagnostic banner
     uint32_t my_id = node_table_get_local_id();
     mesh_antenna_t ant = antenna_get_active();
+    bool ina_ok = ina219_is_present();
 
     ESP_LOGI(TAG, "Local Node ID   : 0x%08lX", (unsigned long)my_id);
     ESP_LOGI(TAG, "Node STA MAC    : %02X:%02X:%02X:%02X:%02X:%02X",
              my_mac[0], my_mac[1], my_mac[2], my_mac[3], my_mac[4], my_mac[5]);
     ESP_LOGI(TAG, "Wi-Fi Channel   : %u", MESH_WIFI_CHANNEL);
     ESP_LOGI(TAG, "Active Antenna  : %s", (ant == ANTENNA_ONBOARD_PCB) ? "ONBOARD CERAMIC" : "EXTERNAL U.FL");
+    ESP_LOGI(TAG, "INA219 Sensor   : %s", ina_ok ? "ONLINE (32V/2A)" : "NOT DETECTED (Graceful Fallback)");
     ESP_LOGI(TAG, "==================================================");
 
-    // 6. Spawn non-blocking, event-driven FreeRTOS tasks
+    // 7. Spawn non-blocking, event-driven FreeRTOS tasks
     xTaskCreate(radio_rx_task,       "radio_rx",     4096, NULL, 5, NULL);
     xTaskCreate(beacon_task,         "beacon",       3072, NULL, 3, NULL);
     xTaskCreate(button_task,         "button",       3072, NULL, 4, NULL);
     xTaskCreate(housekeeping_task,   "housekeeping", 3072, NULL, 2, NULL);
 
-    ESP_LOGI(TAG, "All Stage 3 tasks spawned successfully. System ready.");
+    ESP_LOGI(TAG, "All Stage 4 tasks spawned successfully. System ready.");
 }

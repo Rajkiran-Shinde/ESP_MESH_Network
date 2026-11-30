@@ -9,10 +9,12 @@
  * @brief Packet type identifiers for the mesh protocol
  */
 typedef enum {
-    PKT_TYPE_HELLO = 0x01,  // Beacon / neighbor discovery
-    PKT_TYPE_DATA  = 0x02,  // Application data payload
-    PKT_TYPE_ACK   = 0x03,  // Explicit acknowledgement
-    PKT_TYPE_CMD   = 0x04   // Remote command execution
+    PKT_TYPE_HELLO     = 0x01,  // Beacon / neighbor discovery
+    PKT_TYPE_DATA      = 0x02,  // Application data payload
+    PKT_TYPE_ACK       = 0x03,  // Explicit acknowledgement
+    PKT_TYPE_CMD       = 0x04,  // Remote command execution
+    PKT_TYPE_PROBE     = 0x05,  // Link quality measurement probe (Stage 4)
+    PKT_TYPE_PROBE_ACK = 0x06   // Link quality measurement probe response (Stage 4)
 } mesh_pkt_type_t;
 
 /**
@@ -31,7 +33,29 @@ typedef struct __attribute__((packed)) {
 } mesh_cmd_payload_t;
 
 /**
- * @brief Wire-format packet structure exchanged over ESP-NOW (Stage 3 Node ID enabled)
+ * @brief Stage 4: Probe packet payload carrying burst indexing & battery telemetry
+ */
+typedef struct __attribute__((packed)) {
+    uint32_t probe_batch_id;    // Unique burst sequence/session identifier
+    uint16_t probe_idx;         // Current probe index (1..probe_total)
+    uint16_t probe_total;       // Total probes in this measurement burst
+    uint16_t bus_voltage_mv;    // Local battery/bus voltage in millivolts
+    int16_t  current_ma;        // Local current draw in milliamperes
+} probe_payload_t;
+
+/**
+ * @brief Stage 4: Probe ACK packet payload carrying RTT reflection, remote RSSI, and remote telemetry
+ */
+typedef struct __attribute__((packed)) {
+    uint16_t echoed_seq_num;        // Sequence number of the probe being acknowledged
+    int8_t   rx_rssi_at_peer;       // RSSI of the received probe measured at the peer (dBm)
+    float    peer_forward_pdr;      // Forward packet delivery ratio (d_f) computed at the peer
+    uint16_t peer_bus_voltage_mv;   // Peer battery/bus voltage in millivolts
+    int16_t  peer_current_ma;       // Peer current draw in milliamperes
+} probe_ack_payload_t;
+
+/**
+ * @brief Wire-format packet structure exchanged over ESP-NOW
  */
 typedef struct __attribute__((packed)) {
     uint8_t  magic;                         // Protocol validation byte (0xA5)
@@ -73,5 +97,34 @@ typedef struct {
     uint32_t      rx_packets;               // Total valid packets received from this node
     node_status_t status;                   // ONLINE / OFFLINE / UNUSED
 } node_entry_t;
+
+/**
+ * @brief Stage 4: Comprehensive bidirectional link quality metrics
+ */
+typedef struct {
+    uint32_t peer_id;                       // 32-bit remote Node ID
+    int8_t   last_rssi;                     // Most recently observed RSSI (dBm)
+    float    avg_rssi;                      // EMA-smoothed RSSI (dBm)
+    uint32_t probes_sent;                   // Probes transmitted to this peer
+    uint32_t probe_acks_rx;                 // Valid probe acknowledgements received
+    float    forward_pdr;                   // Forward Packet Delivery Ratio d_f [0.0 - 1.0]
+    float    reverse_pdr;                   // Reverse Packet Delivery Ratio d_r [0.0 - 1.0]
+    float    etx;                           // Expected Transmission Count: 1.0 / (d_f * d_r)
+    uint32_t last_rtt_us;                   // Most recent round-trip time in microseconds
+    float    avg_rtt_us;                    // Running average RTT in microseconds
+    uint32_t min_rtt_us;                    // Minimum observed RTT in microseconds
+    uint32_t max_rtt_us;                    // Maximum observed RTT in microseconds
+} link_metrics_t;
+
+/**
+ * @brief Stage 4: INA219 power and battery telemetry readings
+ */
+typedef struct {
+    bool  sensor_present;                   // true if INA219 was detected on the I2C bus
+    float bus_voltage_v;                    // Voltage on load/battery side (Volts)
+    float shunt_voltage_mv;                 // Voltage across 0.1 ohm shunt (millivolts)
+    float current_ma;                       // Current flowing through shunt (milliamperes)
+    float power_mw;                         // Power consumption (milliwatts)
+} battery_telemetry_t;
 
 #endif // MESH_TYPES_H

@@ -51,6 +51,26 @@ esp_err_t packet_build_ack(mesh_packet_t *pkt, uint32_t dst_id, uint16_t acked_s
 esp_err_t packet_build_cmd(mesh_packet_t *pkt, uint32_t dst_id, mesh_cmd_type_t cmd, uint8_t target_led);
 
 /**
+ * @brief Builds a link measurement probe packet carrying burst indexing and battery telemetry.
+ * 
+ * @param pkt Output packet buffer.
+ * @param dst_id Destination Node ID or MESH_BROADCAST_ID.
+ * @param probe_data Pointer to probe payload struct.
+ * @return esp_err_t ESP_OK on success.
+ */
+esp_err_t packet_build_probe(mesh_packet_t *pkt, uint32_t dst_id, const probe_payload_t *probe_data);
+
+/**
+ * @brief Builds a link measurement probe response packet.
+ * 
+ * @param pkt Output packet buffer.
+ * @param dst_id Destination Node ID to send response to.
+ * @param ack_data Pointer to probe ACK payload struct.
+ * @return esp_err_t ESP_OK on success.
+ */
+esp_err_t packet_build_probe_ack(mesh_packet_t *pkt, uint32_t dst_id, const probe_ack_payload_t *ack_data);
+
+/**
  * @brief Validates raw bytes received from the radio.
  * 
  * Checks magic byte, minimum header length, advertised payload length,

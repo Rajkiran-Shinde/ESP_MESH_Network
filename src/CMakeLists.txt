@@ -4,10 +4,12 @@ idf_component_register(
         "drivers/led_driver.c"
         "drivers/antenna_driver.c"
         "drivers/button_driver.c"
+        "drivers/ina219_driver.c"
         "radio/wifi_radio.c"
         "radio/espnow_driver.c"
         "protocol/packet_protocol.c"
         "identity/node_table.c"
+        "monitoring/link_metrics.c"
     INCLUDE_DIRS
         "../include"
     REQUIRES
@@ -15,4 +17,5 @@ idf_component_register(
         nvs_flash
         driver
         esp_timer
+        esp_driver_i2c
 )
