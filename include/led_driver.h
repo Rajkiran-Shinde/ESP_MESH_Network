@@ -14,4 +14,14 @@ void led_set(led_id_t id, bool on);
 void led_toggle(led_id_t id);
 void led_fast_blink(led_id_t id, int cycles, int interval_ms);
 
+/**
+ * @brief Enables or disables the non-blocking dual-LED (D0 & D1) low-battery warning blink.
+ *
+ * When active, both D0 and D1 blink together continuously via an ESP timer, overriding
+ * normal heartbeat/toggle writes until cleared.
+ *
+ * @param active true to start dual-LED blinking, false to restore normal LED control.
+ */
+void led_set_low_battery_alert(bool active);
+
 #endif

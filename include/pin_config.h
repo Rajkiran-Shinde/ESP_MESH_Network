@@ -5,8 +5,8 @@
 
 // External LEDs (Active-HIGH)
 // PIN_LED_1 (D1 / GPIO 1) is the onboard BLUE user LED - remote CMD_TOGGLE_BLUE_LED target
-#define PIN_LED_0           GPIO_NUM_0   // D0
-#define PIN_LED_1           GPIO_NUM_1   // D1
+#define PIN_LED_0           GPIO_NUM_0   // D0 GREEN LED
+#define PIN_LED_1           GPIO_NUM_1   // D1 BLUE LED
 
 // User Push Button (Active-LOW with internal pull-up)
 #define PIN_BTN             GPIO_NUM_2   // D2

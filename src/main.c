@@ -1,12 +1,11 @@
 #include <stdio.h>
 #include <string.h>
 #include <stddef.h>
+#include <stdbool.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_timer.h"
 #include "esp_log.h"
-#include "esp_sleep.h"
-#include "driver/gpio.h"
 
 #include "config.h"
 #include "mesh_types.h"
@@ -14,6 +13,7 @@
 #include "led_driver.h"
 #include "antenna_driver.h"
 #include "button_driver.h"
+#include "sleep_driver.h"
 #include "ina219_driver.h"
 #include "wifi_radio.h"
 #include "espnow_driver.h"
@@ -24,6 +24,11 @@
 #include "link_metrics.h"
 
 static const char *TAG = "MESH_MAIN";
+
+// Task handles so background tasks can be cleanly suspended before stopping Wi-Fi/ESP-NOW
+static TaskHandle_t s_rx_task_handle = NULL;
+static TaskHandle_t s_beacon_task_handle = NULL;
+static TaskHandle_t s_housekeeping_task_handle = NULL;
 
 /**
  * @brief Task 1: Dedicated Radio Receive Task
@@ -186,7 +191,7 @@ static void radio_rx_task(void *pvParameters)
 
 /**
  * @brief Task 2: Beacon Heartbeat & Discovery Task
- * Periodically broadcasts HELLO discovery beacons and pulses LED_1 (BLUE) as a heartbeat.
+ * Periodically broadcasts HELLO discovery beacons and pulses LED_0 (GREEN) as a heartbeat.
  */
 static void beacon_task(void *pvParameters)
 {
@@ -202,10 +207,10 @@ static void beacon_task(void *pvParameters)
                      (unsigned long)node_table_get_local_id());
         }
 
-        // Pulse LED_ID_1 (BLUE) briefly to indicate node active heartbeat
-        led_set(LED_ID_1, true);
+        // Pulse LED_ID_0 briefly to indicate node active heartbeat
+        led_set(LED_ID_0, true);
         vTaskDelay(pdMS_TO_TICKS(MESH_BEACON_PULSE_MS));
-        led_set(LED_ID_1, false);
+        led_set(LED_ID_0, false);
 
         vTaskDelay(pdMS_TO_TICKS(MESH_HELLO_INTERVAL_MS - MESH_BEACON_PULSE_MS));
     }
@@ -213,9 +218,8 @@ static void beacon_task(void *pvParameters)
 
 /**
  * @brief Task 3: Interrupt-Driven Button & Measurement Probe Burst Task
- * Event-driven with zero polling: blocks on button_wait_for_press(portMAX_DELAY).
- * When pressed, dispatches a non-blocking 20-packet probe burst (50ms interval)
- * to measure RTT, PDR, ETX, and RSSI live.
+ * Event-driven with zero polling: blocks on button_wait_for_event(portMAX_DELAY, &evt).
+ * Short press triggers a 20-packet probe burst; Long hold enters Deep Sleep via sleep_driver.
  */
 static void button_task(void *pvParameters)
 {
@@ -233,41 +237,26 @@ static void button_task(void *pvParameters)
         }
 
         if (evt == BUTTON_EVENT_LONG_HOLD) {
-            // ---- Enter Deep Sleep ----
-            ESP_LOGW(TAG, "[BTN LONG HOLD] Entering Deep Sleep. Wake on D2 (hold %d ms).",
-                     MESH_BTN_LONG_HOLD_MS);
+            ESP_LOGW(TAG, "[BTN LONG HOLD] Shutting down radio and entering Deep Sleep...");
 
-            // Stop mesh/ESP-NOW/Wi-Fi before sleep. esp_deep_sleep_start() never
-            // returns (chip resets on wake), so all FreeRTOS tasks are terminated.
+            // Suspend background tasks so they cannot transmit or toggle LEDs during teardown
+            if (s_beacon_task_handle != NULL) {
+                vTaskSuspend(s_beacon_task_handle);
+            }
+            if (s_rx_task_handle != NULL) {
+                vTaskSuspend(s_rx_task_handle);
+            }
+            if (s_housekeeping_task_handle != NULL) {
+                vTaskSuspend(s_housekeeping_task_handle);
+            }
+
+            // Stop low-battery dual-LED timer cleanly before sleep
+            led_set_low_battery_alert(false);
+
             esp_now_deinit();
             esp_wifi_stop();
 
-            // Indicate entering Deep Sleep by pulsing Green LED (D0) 6 times
-            for (uint8_t i = 0; i < 6; i++) {
-                led_set(LED_ID_0, true);
-                vTaskDelay(pdMS_TO_TICKS(25));
-                led_set(LED_ID_0, false);
-                vTaskDelay(pdMS_TO_TICKS(25));
-            }
-
-            // Wait for button release so it does not immediately re-trigger wakeup
-            while (gpio_get_level(PIN_BTN) == 0) {
-                vTaskDelay(pdMS_TO_TICKS(10));
-            }
-            vTaskDelay(pdMS_TO_TICKS(MESH_BTN_DEBOUNCE_MS));
-
-            // Hold D0 (Green LED) low during Deep Sleep
-            led_set(LED_ID_0, false);
-            gpio_hold_en(PIN_LED_0);
-
-            // Enable GPIO wakeup on D2 (active-LOW button)
-            esp_deep_sleep_enable_gpio_wakeup(BIT(PIN_BTN), ESP_GPIO_WAKEUP_GPIO_LOW);
-
-            ESP_LOGI(TAG, "Deep Sleep enabled. Calling esp_deep_sleep_start()...");
-            esp_deep_sleep_start(); // Never returns
-
-            // Unreachable
-            continue;
+            sleep_driver_enter(); // Never returns
         }
 
         // ---- Short press: normal probe burst ----
@@ -319,13 +308,14 @@ static void button_task(void *pvParameters)
 
 /**
  * @brief Task 4: Node Table Housekeeping & Link Metrics Summary Task
- * Runs every MESH_STATUS_CHECK_MS (2s) to evaluate node health and print
- * periodic summary tables and battery telemetry.
+ * Runs every MESH_STATUS_CHECK_MS (2s) to evaluate node health, print
+ * periodic summary tables, log SoC/SoH telemetry, and trigger low-battery alerts.
  */
 static void housekeeping_task(void *pvParameters)
 {
     ESP_LOGI(TAG, "housekeeping_task started (Priority 2, Check: %d ms)", MESH_STATUS_CHECK_MS);
     uint32_t iteration = 0;
+    bool low_bat_active = false;
 
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(MESH_STATUS_CHECK_MS));
@@ -336,12 +326,30 @@ static void housekeeping_task(void *pvParameters)
         // 2. Age the sliding PDR windows of silent peers so PDR_F decays toward 0.0% and ETX refreshes toward INF
         link_metrics_maintenance();
 
-        // 3. Read and log local battery telemetry if sensor is present
+        // 3. Read and log local battery telemetry & SoC/SoH if sensor is present
         battery_telemetry_t bat;
         ina219_read(&bat);
         if (bat.sensor_present) {
-            ESP_LOGI(TAG, "[POWER] Bus: %.2f V | Shunt: %.2f mV | Current: %.1f mA | Power: %.1f mW",
-                     bat.bus_voltage_v, bat.shunt_voltage_mv, bat.current_ma, bat.power_mw);
+            battery_health_t health;
+            ina219_get_battery_health(&health);
+
+            ESP_LOGI(TAG, "[POWER] Bus: %.2f V | Shunt: %.2f mV | Current: %.1f mA | Power: %.1f mW | SoC: %.1f%% (%.0f mAh) | SoH: %.1f%% (R_int: %.0f mOhm)",
+                     bat.bus_voltage_v, bat.shunt_voltage_mv, bat.current_ma, bat.power_mw,
+                     health.soc_percent, health.remaining_mah,
+                     health.soh_percent, health.internal_resistance_ohm * 1000.0f);
+
+            // Trigger dual-LED (D0 + D1) warning when bus voltage drops below safe limit (3.20 V)
+            if (!low_bat_active && bat.bus_voltage_v > 0.5f && bat.bus_voltage_v < MESH_BAT_LOW_VOLTAGE_V) {
+                low_bat_active = true;
+                led_set_low_battery_alert(true);
+                ESP_LOGW(TAG, "[LOW BATTERY] Bus voltage %.2f V < %.2f V! Blinking D0 and D1.",
+                         bat.bus_voltage_v, MESH_BAT_LOW_VOLTAGE_V);
+            } else if (low_bat_active && bat.bus_voltage_v >= MESH_BAT_RECOVER_VOLTAGE_V) {
+                low_bat_active = false;
+                led_set_low_battery_alert(false);
+                ESP_LOGI(TAG, "[POWER RECOVERED] Bus voltage %.2f V >= %.2f V. Clearing low-battery LED alert.",
+                         bat.bus_voltage_v, MESH_BAT_RECOVER_VOLTAGE_V);
+            }
         }
 
         // 4. Print formatted summaries every ~6 seconds (every 3 iterations)
@@ -354,39 +362,15 @@ static void housekeeping_task(void *pvParameters)
 
 void app_main(void)
 {
-    // --- Deep Sleep wake confirmation state machine ---
-    // Runs before any driver init. On a GPIO wakeup from Deep Sleep, require D2
-    // held for the full MESH_BTN_LONG_HOLD_MS before entering Active mode;
-    // accidental taps return to Deep Sleep.
-    esp_sleep_wakeup_cause_t wake_cause = esp_sleep_get_wakeup_cause();
-    if (wake_cause == ESP_SLEEP_WAKEUP_GPIO) {
-        bool hold_ok = button_verify_hold(MESH_BTN_LONG_HOLD_MS);
-        if (!hold_ok) {
-            // Released early (accidental tap): re-arm wake and return to Deep Sleep
-            ESP_LOGW(TAG, "[WAKE] Hold not confirmed - returning to Deep Sleep");
-            esp_deep_sleep_enable_gpio_wakeup(BIT(PIN_BTN), ESP_GPIO_WAKEUP_GPIO_LOW);
-            esp_deep_sleep_start(); // Never returns
-        }
-
-        // Hold confirmed: release GPIO hold on D0 so led_driver_init can reconfigure it
-        gpio_hold_dis(PIN_LED_0);
-        // Fast-blink Green LED (D0) 6 cycles @ 50ms to confirm Active mode
-        led_fast_blink(LED_ID_0, 6, 50);
-        // Wait for button release before continuing normal init
-        while (gpio_get_level(PIN_BTN) == 0) {
-            vTaskDelay(pdMS_TO_TICKS(10));
-        }
-        vTaskDelay(pdMS_TO_TICKS(MESH_BTN_DEBOUNCE_MS));
-        ESP_LOGI(TAG, "[WAKE] Hold confirmed - entering Active mode");
-    }
+    // 0. Handle Deep Sleep wakeup confirmation (releases holds, initializes LEDs, verifies hold)
+    sleep_driver_handle_wake(MESH_BTN_LONG_HOLD_MS);
 
     ESP_LOGI(TAG, "==================================================");
     ESP_LOGI(TAG, " MeshNet V1.0 - Stage 5: Deep Sleep Wake          ");
     ESP_LOGI(TAG, " ESP-IDF v5.5 | PDR/ETX, Probe, Deep Sleep Wake   ");
     ESP_LOGI(TAG, "==================================================");
 
-    // 1. Initialize Layer 1 hardware drivers
-    led_driver_init();
+    // 1. Initialize remaining Layer 1 hardware drivers (led_driver_init ran in sleep_driver_handle_wake)
     ESP_ERROR_CHECK(antenna_driver_init(ANTENNA_ONBOARD_PCB));
     ESP_ERROR_CHECK(button_driver_init());
     ESP_ERROR_CHECK(ina219_driver_init());
@@ -419,10 +403,10 @@ void app_main(void)
     ESP_LOGI(TAG, "==================================================");
 
     // 7. Spawn non-blocking, event-driven FreeRTOS tasks
-    xTaskCreate(radio_rx_task,       "radio_rx",     4096, NULL, 5, NULL);
-    xTaskCreate(beacon_task,         "beacon",       3072, NULL, 3, NULL);
+    xTaskCreate(radio_rx_task,       "radio_rx",     4096, NULL, 5, &s_rx_task_handle);
+    xTaskCreate(beacon_task,         "beacon",       3072, NULL, 3, &s_beacon_task_handle);
     xTaskCreate(button_task,         "button",       3072, NULL, 4, NULL);
-    xTaskCreate(housekeeping_task,   "housekeeping", 3072, NULL, 2, NULL);
+    xTaskCreate(housekeeping_task,   "housekeeping", 3072, NULL, 2, &s_housekeeping_task_handle);
 
-    ESP_LOGI(TAG, "All Stage 4 tasks spawned successfully. System ready.");
+    ESP_LOGI(TAG, "All Stage 5 tasks spawned successfully. System ready.");
 }

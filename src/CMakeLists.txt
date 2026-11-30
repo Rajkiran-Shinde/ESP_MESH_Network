@@ -5,6 +5,7 @@ idf_component_register(
         "drivers/antenna_driver.c"
         "drivers/button_driver.c"
         "drivers/ina219_driver.c"
+        "drivers/sleep_driver.c"
         "radio/wifi_radio.c"
         "radio/espnow_driver.c"
         "protocol/packet_protocol.c"

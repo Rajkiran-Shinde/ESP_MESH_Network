@@ -1,4 +1,5 @@
 #include "button_driver.h"
+#include "led_driver.h"
 #include "pin_config.h"
 #include "config.h"
 
@@ -112,48 +113,36 @@ bool button_wait_for_press(TickType_t ticks_to_wait)
 
 bool button_wait_for_event(TickType_t ticks_to_wait, button_event_t *out_event)
 {
-    if (s_btn_queue == NULL || out_event == NULL) {
+    if (!button_wait_for_press(ticks_to_wait)) {
         return false;
     }
 
-    // 1. Wait for a debounced press (reuses existing debounce logic)
-    if (!button_wait_for_press(ticks_to_wait)) {
-        return false; // Timed out
-    }
+    uint32_t held_ms = MESH_BTN_DEBOUNCE_MS;
 
-    // 2. Button is confirmed active-LOW. Measure how long it stays held.
-    int64_t press_start_us = esp_timer_get_time();
-    int64_t hold_threshold_us = (int64_t)MESH_BTN_LONG_HOLD_MS * 1000LL;
-
-    while (1) {
-        int64_t now_us = esp_timer_get_time();
-        int64_t held_us = now_us - press_start_us;
-
-        // Long-hold threshold reached
-        if (held_us >= hold_threshold_us) {
-            *out_event = BUTTON_EVENT_LONG_HOLD;
-            break;
-        }
-
-        // Released before threshold -> short press
-        if (gpio_get_level(PIN_BTN) != 0) {
-            *out_event = BUTTON_EVENT_SHORT_PRESS;
-            break;
-        }
-
-        // Yield to other FreeRTOS tasks while polling (never busy-loops)
-        vTaskDelay(pdMS_TO_TICKS(20));
-    }
-
-    // 3. Wait for button release so a single press is not immediately re-triggered
     while (gpio_get_level(PIN_BTN) == 0) {
-        vTaskDelay(pdMS_TO_TICKS(10));
+        // Phone-style feedback: blink Green LED (D0) while charging hold
+        if ((held_ms % MESH_BTN_HOLD_BLINK_MS) < MESH_BTN_POLL_INTERVAL_MS) {
+            led_toggle(LED_ID_0);
+        }
+
+        // Fire immediately once threshold is reached (do not wait for release)
+        if (held_ms >= MESH_BTN_LONG_HOLD_MS) {
+            led_set(LED_ID_0, true); // Solid ON = "Release now, entering sleep"
+            *out_event = BUTTON_EVENT_LONG_HOLD;
+            return true;
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(MESH_BTN_POLL_INTERVAL_MS));
+        held_ms += MESH_BTN_POLL_INTERVAL_MS;
     }
 
-    // Debounce the release edge
+    // Released early -> flush any release bounce and return clean short press
+    led_set(LED_ID_0, false);
     vTaskDelay(pdMS_TO_TICKS(MESH_BTN_DEBOUNCE_MS));
-    xQueueReset(s_btn_queue);
-
+    if (s_btn_queue != NULL) {
+        xQueueReset(s_btn_queue);
+    }
+    *out_event = BUTTON_EVENT_SHORT_PRESS;
     return true;
 }
 
@@ -170,6 +159,6 @@ bool button_verify_hold(uint32_t hold_ms)
         if (gpio_get_level(PIN_BTN) != 0) {
             return false; // Released early (accidental tap)
         }
-        vTaskDelay(pdMS_TO_TICKS(20));
+        vTaskDelay(pdMS_TO_TICKS(MESH_BTN_POLL_INTERVAL_MS));
     }
 }

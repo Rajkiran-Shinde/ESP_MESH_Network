@@ -4,7 +4,7 @@
 #include <stdint.h>
 
 /**
- * @brief Mesh Network Global Configuration Parameters (Stage 4 - Measurement System)
+ * @brief Mesh Network Global Configuration Parameters (Stage 5 - Deep Sleep & Measurement)
  */
 
 // Wireless RF & Wi-Fi configuration
@@ -24,9 +24,13 @@
 #define MESH_STATUS_CHECK_MS           2000        // Housekeeping check interval (2s)
 
 // Timing parameters (in milliseconds)
-#define MESH_HELLO_INTERVAL_MS         3000
+#define MESH_HELLO_INTERVAL_MS         5000
 #define MESH_BTN_DEBOUNCE_MS           50
-#define MESH_BTN_LONG_HOLD_MS          2000       // Press-and-hold threshold (ms) to enter Deep Sleep
+#define MESH_BTN_LONG_HOLD_MS          2000        // Press-and-hold threshold (ms) to enter/exit Deep Sleep
+#define MESH_BTN_POLL_INTERVAL_MS      20          // Non-blocking poll interval while tracking hold
+#define MESH_BTN_HOLD_BLINK_MS         200         // LED toggle cadence during sleep hold charge
+#define MESH_BTN_WAKE_BLINK_MS         150         // LED toggle cadence during wake confirmation hold
+#define MESH_BTN_RELEASE_TIMEOUT_MS    5000        // Safety timeout waiting for button release
 #define MESH_BEACON_PULSE_MS           50
 
 // Stage 4: Measurement System & Link Metrics Configuration
@@ -45,5 +49,18 @@
 
 // Broadcast MAC address
 #define MESH_BROADCAST_MAC             {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}
+
+// Stage 5: Battery SoC & SoH Estimation Parameters (1S Li-ion / LiPo defaults)
+#define MESH_BAT_NOMINAL_CAP_MAH       1200.0f     // Nominal battery capacity in mAh
+#define MESH_BAT_V_EMPTY               3.00f       // 0% SoC cutoff voltage (V)
+#define MESH_BAT_V_FULL                4.20f       // 100% SoC full-charge voltage (V)
+#define MESH_BAT_R_INT_NEW_OHM         0.080f      // Fresh cell internal resistance (80 mOhm -> 100% SoH)
+#define MESH_BAT_R_INT_EOL_OHM         0.300f      // End-of-life internal resistance (300 mOhm -> 0% SoH)
+#define MESH_BAT_IDLE_CURRENT_MA       15.0f       // Threshold below which OCV drift correction applies
+
+// Low-Battery Warning Configuration (Stage 5)
+#define MESH_BAT_LOW_VOLTAGE_V         3.20f       // Trigger dual-LED warning below 3.20 V
+#define MESH_BAT_RECOVER_VOLTAGE_V     3.30f       // Clear warning once voltage recovers above 3.30 V (hysteresis)
+#define MESH_BAT_LOW_BLINK_MS          250         // Dual-LED (D0 + D1) toggle interval during low-battery alert
 
 #endif // CONFIG_H
